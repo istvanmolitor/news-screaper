@@ -14,6 +14,14 @@ Commands:
                                 cascades into queuing further urls, down to pages
     run         [--domain d] [--limit N]
                                 discover, then download, for every active domain
+    parse       [--domain d] [--limit N] [--force]
+                                convert downloaded pages into json files under
+                                data/json/; only not-yet-parsed ones, unless
+                                --force regenerates everything regardless
+    parse-all   [--domain d] [--force]
+                                convert every downloaded page into json - i.e.
+                                all of them, not just one batch; --force
+                                regenerates ones already parsed too
     menu                        interactive terminal admin menu
 """
 import argparse
@@ -32,7 +40,11 @@ from app.service import (
     delete_domain,
     discover_domain,
     download_domain,
+    downloaded_page_count,
     find_domain,
+    parse_all,
+    parse_domain,
+    unparsed_page_count,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -58,6 +70,20 @@ def _download_with_progress(db, domain: Domain, limit: int) -> int:
             progress.update(task, completed=downloaded, description=url_obj.url[:60])
 
         return download_domain(db, domain, limit, on_progress=on_progress)
+
+
+def _parse_with_progress(db, domain: Domain, limit: int, force: bool = False) -> int:
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+    ) as progress:
+        task = progress.add_task(f"Parsing ({domain.name})", total=limit)
+
+        def on_progress(url_obj: Url, processed: int) -> None:
+            progress.update(task, completed=processed, description=url_obj.url[:60])
+
+        return parse_domain(db, domain, limit, on_progress=on_progress, force=force)
 
 
 def cmd_add_domain(args: argparse.Namespace) -> None:
@@ -119,6 +145,37 @@ def cmd_run(args: argparse.Namespace) -> None:
         print(f"{domain.name}: {count} page(s) downloaded")
 
 
+def cmd_parse(args: argparse.Namespace) -> None:
+    db = get_session()
+    for domain in _active_domains(db, args.domain):
+        count = _parse_with_progress(db, domain, args.limit, force=args.force)
+        print(f"{domain.name}: {count} page(s) parsed")
+
+
+def cmd_parse_all(args: argparse.Namespace) -> None:
+    db = get_session()
+    domains = _active_domains(db, args.domain)
+    count_fn = downloaded_page_count if args.force else unparsed_page_count
+    total = sum(count_fn(db, d) for d in domains)
+    if total == 0:
+        print("nothing to parse")
+        return
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+    ) as progress:
+        task = progress.add_task("Parsing (all)", total=total)
+
+        def on_progress(url_obj: Url, processed: int) -> None:
+            progress.update(task, completed=processed, description=url_obj.url[:60])
+
+        count = parse_all(db, domains, on_progress=on_progress, force=args.force)
+
+    print(f"{count} page(s) parsed")
+
+
 def cmd_menu(args: argparse.Namespace) -> None:
     run_admin_menu()
 
@@ -165,6 +222,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--domain", help="limit to a single domain")
     p_run.add_argument("--limit", type=int, default=50, help="max pages to download per domain")
     p_run.set_defaults(func=cmd_run)
+
+    p_parse = sub.add_parser("parse", help="convert downloaded pages into json files under data/json/")
+    p_parse.add_argument("--domain", help="limit to a single domain")
+    p_parse.add_argument("--limit", type=int, default=50, help="max pages to parse per domain")
+    p_parse.add_argument("--force", action="store_true", help="regenerate already-parsed pages too")
+    p_parse.set_defaults(func=cmd_parse)
+
+    p_parse_all = sub.add_parser("parse-all", help="convert every downloaded page into json, not just one batch")
+    p_parse_all.add_argument("--domain", help="limit to a single domain")
+    p_parse_all.add_argument("--force", action="store_true", help="regenerate already-parsed pages too")
+    p_parse_all.set_defaults(func=cmd_parse_all)
 
     p_menu = sub.add_parser("menu", help="interactive terminal admin menu")
     p_menu.set_defaults(func=cmd_menu)

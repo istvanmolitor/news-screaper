@@ -6,6 +6,7 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -57,7 +58,12 @@ class Domain(Base):
 
 class Url(Base):
     __tablename__ = "urls"
-    __table_args__ = (UniqueConstraint("url_hash", name="uq_urls_url_hash"),)
+    __table_args__ = (
+        UniqueConstraint("url_hash", name="uq_urls_url_hash"),
+        # the parse pass filters on exactly these columns, and with millions
+        # of rows expected, a full table scan per domain isn't an option.
+        Index("ix_urls_parse_queue", "domain_id", "status", "url_type", "parsed_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     domain_id: Mapped[int] = mapped_column(ForeignKey("domains.id"), nullable=False)
@@ -77,5 +83,6 @@ class Url(Base):
 
     discovered_at: Mapped[DateTime] = mapped_column(DateTime, server_default=func.now())
     downloaded_at: Mapped[DateTime | None] = mapped_column(DateTime, nullable=True)
+    parsed_at: Mapped[DateTime | None] = mapped_column(DateTime, nullable=True)
 
     domain: Mapped[Domain] = relationship(back_populates="urls")

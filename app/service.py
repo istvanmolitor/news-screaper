@@ -8,6 +8,7 @@ for a sitemap index) it lists; downloading an RSS url enqueues the pages it
 links to - cascading all the way down to PAGE urls.
 """
 import hashlib
+import json
 import logging
 import shutil
 from collections.abc import Callable
@@ -19,8 +20,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import DATA_DIR, DEFAULT_CRAWL_DELAY
-from app.downloader import HTML_SUBDIR, DomainDownloader
+from app.downloader import HTML_SUBDIR, DomainDownloader, json_path_for
 from app.models import Domain, Url, UrlStatus, UrlType
+from app.parsers import get_parser
 from app.robots import parse_robots
 from app.rss import parse_rss
 from app.sitemap import parse_sitemap
@@ -235,3 +237,125 @@ def download_domain(
         downloader.close()
 
     return downloaded
+
+
+def parse_domain(
+    db: Session,
+    domain: Domain,
+    limit: int,
+    on_progress: Callable[[Url, int], None] | None = None,
+    force: bool = False,
+) -> int:
+    """Turn up to `limit` already-downloaded PAGE urls for `domain` into
+    json files under data/json/ (same domain/shard layout as data/html/),
+    using the domain's registered parser class (falling back to the generic
+    one). Returns the number of urls processed.
+
+    Without `force`, only urls with `parsed_at IS NULL` are picked up - the
+    normal incremental mode. With `force`, every downloaded PAGE url is
+    reprocessed and its json file overwritten, e.g. to regenerate everything
+    after a parser change; an id cursor (not `parsed_at`) tracks progress
+    through the batch in that case, since parsed_at can't tell "already
+    reprocessed this call" from "reprocessed last time" once it's being
+    overwritten regardless.
+
+    `parsed_at` is stamped whether parsing succeeds or fails, so a page that
+    keeps failing isn't picked up again on every call - with millions of
+    rows expected, an unbounded retry loop isn't an option. Failures are
+    recorded in `error` instead.
+
+    `on_progress`, if given, is called after every url processed, with that
+    url and the running processed count - e.g. to drive a progress bar.
+    """
+    parser = get_parser(domain.name)
+    processed = 0
+    last_id = 0
+
+    while processed < limit:
+        query = db.query(Url).filter_by(
+            domain_id=domain.id,
+            status=UrlStatus.DOWNLOADED,
+            url_type=UrlType.PAGE,
+        )
+        if force:
+            query = query.filter(Url.id > last_id).order_by(Url.id.asc())
+        else:
+            query = query.filter(Url.parsed_at.is_(None)).order_by(Url.id.asc())
+        url_obj = query.first()
+        if url_obj is None:
+            break
+        last_id = url_obj.id
+
+        try:
+            html = Path(url_obj.file_path).read_text(encoding="utf-8")
+            data = parser.parse(html, url_obj.url)
+            json_path = json_path_for(domain.name, url_obj.url)
+            json_path.parent.mkdir(parents=True, exist_ok=True)
+            json_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001 - keep parsing other urls
+            url_obj.error = str(exc)[:500]
+            logger.warning("failed to parse %s: %s", url_obj.url, exc)
+        else:
+            url_obj.error = None
+
+        url_obj.parsed_at = datetime.utcnow()
+        processed += 1
+
+        db.add(url_obj)
+        db.commit()
+        if on_progress:
+            on_progress(url_obj, processed)
+
+    return processed
+
+
+def unparsed_page_count(db: Session, domain: Domain) -> int:
+    return (
+        db.query(func.count(Url.id))
+        .filter_by(domain_id=domain.id, status=UrlStatus.DOWNLOADED, url_type=UrlType.PAGE)
+        .filter(Url.parsed_at.is_(None))
+        .scalar()
+    )
+
+
+def downloaded_page_count(db: Session, domain: Domain) -> int:
+    return (
+        db.query(func.count(Url.id))
+        .filter_by(domain_id=domain.id, status=UrlStatus.DOWNLOADED, url_type=UrlType.PAGE)
+        .scalar()
+    )
+
+
+def parse_all(
+    db: Session,
+    domains: list[Domain],
+    on_progress: Callable[[Url, int], None] | None = None,
+    force: bool = False,
+) -> int:
+    """Parse every downloaded page across `domains` - i.e. convert every
+    html file into its json counterpart. Without `force`, only not-yet-
+    parsed pages; with `force`, every one of them is regenerated (e.g.
+    after a parser change). One `parse_domain` call per domain, sized to
+    that domain's exact remaining count - still safe at millions of rows,
+    since parse_domain streams and commits one row at a time regardless of
+    how large that count is. Returns the total number of pages processed.
+
+    `on_progress`, if given, is called after every url processed, with that
+    url and the running total processed count across all domains.
+    """
+    count_fn = downloaded_page_count if force else unparsed_page_count
+    total = 0
+    for domain in domains:
+        remaining = count_fn(db, domain)
+        if remaining == 0:
+            continue
+
+        def _bump(url_obj: Url, _count: int) -> None:
+            nonlocal total
+            total += 1
+            if on_progress:
+                on_progress(url_obj, total)
+
+        parse_domain(db, domain, remaining, on_progress=_bump, force=force)
+
+    return total

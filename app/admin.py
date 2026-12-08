@@ -15,7 +15,11 @@ from app.service import (
     discover_domain,
     domain_url_counts,
     download_domain,
+    downloaded_page_count,
     list_domains,
+    parse_all,
+    parse_domain,
+    unparsed_page_count,
 )
 
 EXIT = "Kilépés"
@@ -130,6 +134,83 @@ def _action_run(db) -> None:
     print(f"{domain.name}: {count} lap letöltve")
 
 
+def _parse_with_progress(db, domain: Domain, limit: int, force: bool = False) -> int:
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+    ) as progress:
+        task = progress.add_task(f"Feldolgozás ({domain.name})", total=limit)
+
+        def on_progress(url_obj: Url, processed: int) -> None:
+            progress.update(task, completed=processed, description=url_obj.url[:60])
+
+        return parse_domain(db, domain, limit, on_progress=on_progress, force=force)
+
+
+def _action_parse(db) -> None:
+    domain = _pick_domain(db)
+    if domain is None:
+        return
+    limit_raw = _text("Feldolgozandó lapok max. száma", default="50")
+    if not limit_raw:
+        return
+    count = _parse_with_progress(db, domain, int(limit_raw))
+    print(f"{domain.name}: {count} lap feldolgozva")
+
+
+def _action_parse_all(db) -> None:
+    domains = list_domains(db)
+    total = sum(unparsed_page_count(db, d) for d in domains)
+    if total == 0:
+        print("Nincs feldolgozandó lap.")
+        return
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+    ) as progress:
+        task = progress.add_task("Feldolgozás (minden domain)", total=total)
+
+        def on_progress(url_obj: Url, processed: int) -> None:
+            progress.update(task, completed=processed, description=url_obj.url[:60])
+
+        count = parse_all(db, domains, on_progress=on_progress)
+
+    print(f"{count} lap feldolgozva (minden domain).")
+
+
+def _action_regenerate_all(db) -> None:
+    domains = list_domains(db)
+    total = sum(downloaded_page_count(db, d) for d in domains)
+    if total == 0:
+        print("Nincs letöltött lap.")
+        return
+
+    confirmed = questionary.confirm(
+        f"Ez újra feldolgozza és felülírja mind a {total} már letöltött lap json fájlját. Folytatod?",
+        default=False,
+    ).ask()
+    if not confirmed:
+        print("Megszakítva.")
+        return
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+    ) as progress:
+        task = progress.add_task("Újragenerálás (minden domain)", total=total)
+
+        def on_progress(url_obj: Url, processed: int) -> None:
+            progress.update(task, completed=processed, description=url_obj.url[:60])
+
+        count = parse_all(db, domains, on_progress=on_progress, force=True)
+
+    print(f"{count} lap újragenerálva (minden domain).")
+
+
 def _action_stats(db) -> None:
     domain = _pick_domain(db)
     if domain is None:
@@ -166,6 +247,9 @@ MENU = [
     ("Discover (robots.txt felvétele a sorba)", _action_discover),
     ("Letöltés (download)", _action_download),
     ("Teljes futás (discover + download)", _action_run),
+    ("Feldolgozás (HTML -> JSON)", _action_parse),
+    ("Minden HTML feldolgozása (összes domain)", _action_parse_all),
+    ("Minden JSON újragenerálása (összes domain, felülírja a meglévőt)", _action_regenerate_all),
     ("Domain statisztika", _action_stats),
     (EXIT, None),
 ]

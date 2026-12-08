@@ -23,6 +23,9 @@ _SAFE_CHARS = re.compile(r"[^a-zA-Z0-9._-]+")
 # sharding by the md5 of the filename keeps any single directory from ever
 # holding more than a few thousand entries, even with millions of pages.
 HTML_SUBDIR = "html"
+# parsed articles mirror that same domain/shard1/shard2 layout, under
+# data/json/ instead, so the two trees line up file-for-file.
+JSON_SUBDIR = "json"
 
 
 def strip_scripts(html: str) -> str:
@@ -53,6 +56,16 @@ def file_path_for(domain_name: str, url: str, ext: str = ".html") -> Path:
     filename = slug if slug.lower().endswith(ext.lower()) else f"{slug}{ext}"
     shard1, shard2 = _shard_dirs(filename)
     return Path(DATA_DIR) / HTML_SUBDIR / domain_name / shard1 / shard2 / filename
+
+
+def json_path_for(domain_name: str, url: str) -> Path:
+    """Where the parsed-json counterpart of `file_path_for(..., ext='.html')`
+    lives - same domain/shard1/shard2 bucket, just under data/json/ with a
+    .json suffix instead.
+    """
+    html_path = file_path_for(domain_name, url, ext=".html")
+    relative = html_path.relative_to(Path(DATA_DIR) / HTML_SUBDIR)
+    return (Path(DATA_DIR) / JSON_SUBDIR / relative).with_suffix(".json")
 
 
 class DomainDownloader:
