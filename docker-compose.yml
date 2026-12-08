@@ -1,0 +1,40 @@
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-news_scraper}
+      MYSQL_USER: ${DB_USER:-scraper}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-scraper}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    ports:
+      - "${DB_HOST_PORT:-3307}:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD:-root}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  scraper:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-news_scraper}
+      DB_USER: ${DB_USER:-scraper}
+      DB_PASSWORD: ${DB_PASSWORD:-scraper}
+      DATA_DIR: /app/data
+      DEFAULT_CRAWL_DELAY: ${DEFAULT_CRAWL_DELAY:-2}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-15}
+      USER_AGENT: ${USER_AGENT:-NewsScraperBot/1.0 (+https://example.com/bot)}
+    volumes:
+      - ./data:/app/data
+    command: ["--help"]
+
+volumes:
+  mysql_data:
